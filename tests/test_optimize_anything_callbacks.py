@@ -3,7 +3,7 @@
 
 """Tests for GEPACallback support in optimize_anything."""
 
-from gepa.optimize_anything import (
+from gepa.gepa_launcher import (
     EngineConfig,
     GEPAConfig,
     ReflectionConfig,

@@ -25,7 +25,7 @@ from gskill.cost_tracker import reset_tracker
 from gskill.experiment_logger import ExperimentLogger, set_logger
 from gskill.swe_fitness_fn import create_swe_fitness_fn
 
-from gepa.optimize_anything import EngineConfig, GEPAConfig, ReflectionConfig, TrackingConfig, optimize_anything
+from gepa.gepa_launcher import EngineConfig, GEPAConfig, ReflectionConfig, TrackingConfig, optimize_anything
 from gepa.utils.stop_condition import TimeoutStopCondition
 
 
@@ -168,7 +168,7 @@ Provide the new skills within a SINGLE ``` block. Only include one ``` block, if
         Matches from the first ``` to the last ``` to handle nested backtick references.
         """
         # Find the first code fence (with optional language tag)
-        first = re.search(r"```(?:\w*\n)?", response_text)
+        first = re.search(r"```(?:\w*[ \t]*\r?\n)?", response_text)
         if not first:
             return response_text.strip()
 

@@ -5,7 +5,7 @@
     <article class="md-content__inner md-typeset">
 
         <header class="blog-post-header">
-            <h1 class="blog-post-title">{{ page.title | replace("optimize_anything", '<span class="gradient-code">optimize_anything</span>') | safe }}</h1>
+            <h1 class="blog-post-title">{{ page.title | replace("optimize_anything", '<span class="gradient-code">optimize_anything</span>') | replace("Goes omni", 'Goes <span class="gradient-code">omni</span>') | safe }}</h1>
 
             <div class="blog-post-byline">
                 {% if page.meta.date and page.meta.date.created %}
@@ -18,9 +18,12 @@
 
                 {% if page.authors %}
                     <span class="blog-post-authors">
+                        {%- if page.meta.guest -%}
+                            <span class="blog-post-contrib-label">Community Blog Contributed by</span>
+                        {%- endif -%}
                         {%- for author in page.authors %}
                             {%- if author.url -%}
-                                <a href="{{ author.url }}">{{ author.name }}</a>
+                                <a href="{{ author.url }}"{% if page.meta.external_links_new_tab %} target="_blank" rel="noopener noreferrer"{% endif %}>{{ author.name }}</a>
                             {%- else -%}
                                 {{ author.name }}
                             {%- endif -%}

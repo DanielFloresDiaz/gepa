@@ -9,13 +9,13 @@ import tempfile
 
 import pytest
 
-from gepa.image import Image
-from gepa.optimize_anything import (
+from gepa.gepa_launcher import (
     EngineConfig,
     GEPAConfig,
     ReflectionConfig,
     optimize_anything,
 )
+from gepa.image import Image
 from gepa.strategies.instruction_proposal import InstructionProposalSignature
 
 # ---------------------------------------------------------------------------

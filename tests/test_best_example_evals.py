@@ -3,7 +3,9 @@
 
 """Tests for OptimizationState / best_example_evals warm-start feature."""
 
-from gepa.optimize_anything import (
+import pytest
+
+from gepa.gepa_launcher import (
     EngineConfig,
     GEPAConfig,
     OptimizationState,

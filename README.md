@@ -61,6 +61,13 @@ To install the latest from `main`:
 pip install git+https://github.com/gepa-ai/gepa.git
 ```
 
+Python 3.15 is supported by the core package and the dependency-free
+`gepa[dspy]` extra on `main`; a release containing this support is needed
+before installing from PyPI. Optional integrations have their own dependency
+requirements. Use Python 3.10–3.14 for `gepa[full]` and `gepa[confidence]`
+until their dependencies support Python 3.15. Callable models and evaluators
+do not require these extras.
+
 ---
 
 ## Quick Start
@@ -130,6 +137,17 @@ result = optimize_anything(
 )
 ```
 
+### Use GEPA as an Agent Skill
+
+GEPA also ships as an **[Agent Skill](https://agentskills.io/)** so coding agents can drive `optimize_anything` for you. In a clone of this repo, Claude Code — and other agents that read `.claude/skills/` (Cursor, VS Code/Copilot, Codex, Gemini CLI) — auto-discover it at [`.claude/skills/gepa-optimize-anything/`](.claude/skills/gepa-optimize-anything/). To use it in any other project, install the plugin from this repo's marketplace:
+
+```bash
+/plugin marketplace add gepa-ai/gepa
+/plugin install gepa-optimize-anything@gepa
+```
+
+See the [Agent Skill guide](https://gepa-ai.github.io/gepa/guides/agent-skill/) for details.
+
 ---
 
 ## How It Works
@@ -162,6 +180,7 @@ GEPA connects to your system via the [`GEPAAdapter`](src/gepa/core/adapter.py) i
 | [MCP Adapter](src/gepa/adapters/mcp_adapter/) | Optimize [MCP](https://modelcontextprotocol.io/) tool descriptions and system prompts |
 | [TerminalBench](src/gepa/adapters/terminal_bench_adapter/) | Optimize the [Terminus](https://www.tbench.ai/terminus) terminal-use agent |
 | [AnyMaths](src/gepa/adapters/anymaths_adapter/) | Mathematical problem-solving and reasoning tasks |
+| [LangChain](src/gepa/adapters/langchain_adapter/) | Optimize prompts for any LangChain pipeline — chat models, tool-using agents, LangGraph. `pip install "gepa[langchain]"` |
 
 See the [adapters guide](https://gepa-ai.github.io/gepa/guides/adapters/) for how to build your own, and [DSPy's adapter](https://github.com/stanfordnlp/dspy/tree/main/dspy/teleprompt/gepa/gepa_utils.py) as a reference.
 
@@ -177,7 +196,8 @@ GEPA is integrated into several major frameworks:
 - **[Pydantic](https://pydantic.dev/articles/prompt-optimization-with-gepa)** — Prompt optimization for Pydantic AI.
 - **[OpenAI Cookbook](https://cookbook.openai.com/examples/partners/self_evolving_agents/autonomous_agent_retraining)** — Self-evolving agents with GEPA.
 - **[HuggingFace Cookbook](https://huggingface.co/learn/cookbook/en/dspy_gepa)** — Prompt optimization guide.
-- **[Google ADK](https://adk.dev/optimize/)** — Built-in agent optimization in Google's Agent Development Kit. [Community tutorial](https://raphaelmansuy.github.io/adk_training/blog/gepa-optimization-tutorial/).
+- **[Google ADK / Gemini Enterprise Agent Platform](https://docs.cloud.google.com/gemini-enterprise-agent-platform/optimize/evaluation/optimize-agent)** — `adk optimize` powered by GEPA, also shipped inside Google Cloud's Gemini Enterprise Agent Platform Quality Flywheel. [ADK docs](https://adk.dev/optimize/) · [Community tutorial](https://raphaelmansuy.github.io/adk_training/blog/gepa-optimization-tutorial/).
+- **[Microsoft AI: MAI-Thinking-1](https://microsoft.ai/wp-content/uploads/2026/06/main_20260602_2.pdf)** — Uses GEPA / DSPy to optimize the Qwen3-30B LLM-judge prompt that filters Code pages in the model's pre-training pipeline (~233B tokens of curated data).
 
 ---
 
@@ -388,7 +408,7 @@ Finally:
   - [Comet ML Opik](https://www.comet.com/docs/opik/agent_optimization/algorithms/gepa_optimizer) - Core optimization algorithm in Opik Agent Optimizer.
   - [OpenAI Cookbook](https://cookbook.openai.com/examples/partners/self_evolving_agents/autonomous_agent_retraining) - Self-evolving agents with GEPA.
   - [HuggingFace Cookbook](https://huggingface.co/learn/cookbook/en/dspy_gepa) - Prompt optimization guide.
-  - [Google ADK](https://adk.dev/optimize/) - Built-in agent optimization in Google's Agent Development Kit. [Community tutorial](https://raphaelmansuy.github.io/adk_training/blog/gepa-optimization-tutorial/).
+  - [Google ADK / Gemini Enterprise Agent Platform](https://docs.cloud.google.com/gemini-enterprise-agent-platform/optimize/evaluation/optimize-agent) - `adk optimize` powered by GEPA, also shipped inside Google Cloud's Gemini Enterprise Agent Platform Quality Flywheel. [ADK docs](https://adk.dev/optimize/) · [Community tutorial](https://raphaelmansuy.github.io/adk_training/blog/gepa-optimization-tutorial/).
   - [Contributed Adapters](src/gepa/adapters/) – see our adapter templates and issue tracker to request new integrations.
     - [DefaultAdapter](src/gepa/adapters/default_adapter/) - System Prompt Optimization for a single-turn task.
     - [ConfidenceAdapter](src/gepa/adapters/confidence_adapter/) - Logprob-aware classification optimization using [`llm-structured-confidence`](https://github.com/rodolfonobrega/llm-structured-confidence). Detects lucky guesses by extracting token-level logprobs from structured JSON outputs with `enum` constraints, and feeds confidence diagnostics (logprob, probability, top alternatives) into the reflection LLM. Install with `pip install "gepa[confidence]"`. See the [guide](https://gepa-ai.github.io/gepa/guides/confidence-adapter/).
@@ -396,7 +416,11 @@ Finally:
     - [MCP Adapter](src/gepa/adapters/mcp_adapter/) - Optimize [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) tool usage. Supports local stdio servers, remote SSE/HTTP servers, and optimizes tool descriptions and system prompts.
     - [TerminalBench Adapter](src/gepa/adapters/terminal_bench_adapter/) - Easily integrating GEPA into a Terminus, a sophisticated external agentic pipeline, and optimizing the agents' system prompt.
     - [AnyMaths Adapter](src/gepa/adapters/anymaths_adapter/) - Adapter for optimizing mathematical problem-solving and reasoning tasks. Contributed by [@egmaminta](www.linkedin.com/in/egmaminta).
+    - [LangChain Adapter](src/gepa/adapters/langchain_adapter/) - Optimize prompts for any LangChain pipeline: single-turn chat models, tool-using agents built with `create_agent`, custom LangGraph graphs, RAG, and more. Provider-agnostic via LangChain's `init_chat_model`. Install with `pip install "gepa[langchain]"` plus a provider package (e.g. `langchain-openai`).
 - **GEPA uses**
+    - [Microsoft AI: MAI-Thinking-1](https://microsoft.ai/wp-content/uploads/2026/06/main_20260602_2.pdf) — GEPA / DSPy optimizes the Qwen3-30B LLM-judge prompt used to filter Code pages in the pre-training pipeline (~233B tokens curated from ~2,000 human labels).
+    - [Nubank: Building Customer Support AI Agents at 100M-User Scale](https://arxiv.org/abs/2606.08867) — GEPA inside DSPy optimizes LLM-as-a-Judge prompts; lifts E2 eval accuracy 68.88% → 88.89%, drives Cohen's κ (GPT-4.1 vs GPT-4.1-mini) from 0.00 → 0.745; downstream production wins include +37pp AI transactional NPS and +29pp self-service rate across 5 deployed domains.
+    - [Google: Gemini Enterprise Agent Platform — `adk optimize` powered by GEPA](https://docs.cloud.google.com/gemini-enterprise-agent-platform/optimize/evaluation/optimize-agent)
     - [Nous Research Hermes Agent: evolutionary self-improvement with DSPy + GEPA](https://github.com/NousResearch/hermes-agent-self-evolution)
     - [Context Compression using GEPA](https://github.com/Laurian/context-compression-experiments-2508)
     - [GEPA Integration into SuperOptiX-AI](https://github.com/SuperagenticAI/gepa-eval)
@@ -405,11 +429,16 @@ Finally:
     - [GEPA in Go Programming Language](https://github.com/XiaoConstantine/dspy-go)
     - [100% accuracy using GEPA on the clock-hands problem](https://colab.research.google.com/drive/1W-XNxKL2CXFoUTwrL7GLCZ7J7uZgXsut?usp=sharing)
     - [Prompt Optimization for Reliable Backdoor Detection in AI-Generated Code](https://www.lesswrong.com/posts/bALBxf3yGGx4bvvem/prompt-optimization-can-enable-ai-control-research)
+    - [Attack Selection Reduces Safety in Concentrated AI Control Settings (Pivotal Research + Redwood) — GEPA-optimized red-team prompts outperform handwritten rubric prompts at evading trusted monitoring](https://arxiv.org/abs/2602.04930)
+    - [Going recursive: RLM-GEPA on AppWorld (Gabriel Lespérance) — PredictRLM(GPT-5.5 low) hits 0.917 TGC / 0.839 SGC unoptimized (beats leaderboard 0.804 SGC); RLM-GEPA lifts to 0.940 TGC / 0.911 SGC](https://x.com/GabLesperance/status/2060754345247863075)
+    - [DivSkill-SQL: Residual Skill Optimization for Text-to-SQL Ensembles (UC San Diego + Microsoft) — adopts GEPA as inner-loop skill optimizer; +11.1pp on Spider2-Lite Snowflake, +8.3pp on BigQuery, +2.6pp on BIRD-Critic over CHASE-SQL](https://arxiv.org/abs/2605.21792)
+    - [DD-GEPA: Dialogue Disentanglement Prompt Optimization (Yokohama National University) — three-component prompt (task instruction / utterance representation / output instruction) optimized with GEPA; Qwen3-30B F1 39.40 → 42.52 on the Kummerfeld benchmark](https://arxiv.org/abs/2606.07894)
     - [Teaching LLMs to Diagnose Production Incidents with ATLAS+GEPA](https://www.arc.computer/blog/atlas-sre-diagnosis)
     - [DataBricks: Building State-of-the-Art Enterprise Agents 90x Cheaper with GEPA](https://www.databricks.com/blog/building-state-art-enterprise-agents-90x-cheaper-automated-prompt-optimization)
     - [comet-ml/opik adds support for GEPA](https://www.comet.com/docs/opik/agent_optimization/algorithms/gepa_optimizer)
     - [Tuning small models (Gemma3-1B) for writing fiction](https://meandnotes.substack.com/p/i-taught-a-small-llm-to-write-fiction?triedRedirect=true)
     - [Cut OCR Error Rates by upto 38% across model classes (Gemini 2.5 Pro, 2.5 Flash, 2.0 Flash)](https://www.intrinsic-labs.ai/research/ocr-gepa-v1.pdf)
+    - [LanceDB: Handwritten Medical-Notes OCR Pipeline with DSPy + GEPA — normalized OCR match 54.1% → 59.4%, avg edit distance 1.01 → 0.87 on Gemini 3.1 Flash Lite, ~15 min run on a laptop](https://www.lancedb.com/blog/make-handwritten-notes-searchable-optimizing-an-ocr-pipeline-with-lancedb)
     - [Optimizing a Data Analysis coding agent with GEPA, using execution-guided feedback on real-world workloads](https://medium.com/firebird-technologies/context-engineering-improving-ai-coding-agents-using-dspy-gepa-df669c632766)
     - [Generating Naruto (Anime) style dialogues with GPT-4o-mini using GEPA](https://zenn.dev/cybernetics/articles/39fb763aca746c)
     - [Augmenting RL-tuned models with GEPA: Achieving +142% student performance improvement by augmenting a RL-tuned teacher with GEPA](https://www.arc.computer/blog/supercharging-rl-with-online-optimization)
@@ -419,9 +448,31 @@ Finally:
     - [Google ADK: Official agent optimization powered by GEPA](https://adk.dev/optimize/)
     - [HuggingFace Cookbook on prompt optimization for with DSPy and GEPA](https://huggingface.co/learn/cookbook/en/dspy_gepa)
     - [OpenAI Cookbook showing how to build self-evolving agents using GEPA](https://cookbook.openai.com/examples/partners/self_evolving_agents/autonomous_agent_retraining)
+    - [MarkTechPost tutorial: Reflective Prompt Optimization with GEPA — multi-component prompts, structured feedback, held-out validation](https://www.marktechpost.com/2026/06/07/building-reflective-prompt-optimization-with-gepa-multi-component-prompts-structured-feedback-and-held-out-validation/)
     - [What Do Prompts Reveal About Model Capabilities in Low-Resource Languages? (AfricaNLP 2026)](https://openreview.net/attachment?id=7JZmTp85Yf&name=pdf)
     - [Beyond the Answer: Decoding the Behavior of LLMs as Scientific Reasoners (ICLR 2026 Workshop)](https://arxiv.org/abs/2603.28038)
     - [Self-Optimizing Multi-Agent Systems for Deep Research (ECIR 2026 Workshop) — GEPA outperforms TextGrad and expert-crafted prompts](https://arxiv.org/abs/2604.02988)
+    - [Prompt Optimisation for Error Detection in Medical Notes (MEDEC) — GPT-5 0.669 → 0.785, Qwen3-32B 0.578 → 0.690](https://arxiv.org/abs/2602.22483)
+    - [Automated Risk-of-Bias Assessment of Clinical Trials — GEPA-optimized prompts across 7 RoB domains, 30–40% improvement](https://arxiv.org/abs/2512.01452)
+    - [Clinical NER: GEPA vs Bio+ClinicalBERT (IEEE BigData 2025) — up to 12.5% F1 lift in zero-shot clinical NER](https://ieeexplore.ieee.org/abstract/document/11401686)
+    - [Prompt Triage: Structured Optimization for VLMs on Medical Imaging (Stanford) — median 53% relative improvement on 5 imaging tasks](https://arxiv.org/abs/2511.11898)
+    - [Cancer-Myth: GEPA-optimized precautionary prompts for false presuppositions in cancer patient questions](https://arxiv.org/abs/2504.11373)
+    - [WER is Unaware (IWSDS 2026) — GEPA-optimized LLM-as-a-Judge for clinical ASR risk (90% accuracy, κ=0.816)](https://aclanthology.org/2026.iwsds-1.39.pdf)
+    - [EvoClinician — GEPA baseline on Med-Inquire multi-turn medical diagnosis](https://arxiv.org/abs/2601.22964)
+    - [TRACE — two-phase evolution "inspired by GEPA" over streaming EHRs](https://arxiv.org/abs/2602.12833)
+    - [SecureForge (Stanford) — GEPA-based hardening of code-gen LLMs against vulnerabilities; outperforms MIPRO](https://arxiv.org/abs/2605.08382)
+    - [OrchMAS — GEPA as MAS prompt-optimization baseline across six QA benchmarks](https://arxiv.org/abs/2603.03005)
+    - [REVERE (TCS + Yale) — GEPA as offline baseline on scientific research-coding (SUPER, RCB, ScienceAgentBench)](https://arxiv.org/abs/2603.20667)
+    - [Empowering Small Models for GPU Parallelization (OpenACC) — GPT-5 Nano to 100% compilation on PolyBench](https://arxiv.org/abs/2601.08884)
+    - [Automated Refinement of Essay Scoring Rubrics (U. Tokyo) — "a simplified version of GEPA"](https://arxiv.org/abs/2510.09030)
+    - [Optimized Agentic AI Systems for Asset Pricing (SSRN)](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=6474601)
+    - [VeriInteresting — GEPA-style prompt evolution for Verilog HDL code generation](https://arxiv.org/abs/2603.08715)
+    - [VeriAct — GEPA as a core part of formal specification synthesis](https://arxiv.org/abs/2604.00280)
+    - [Survey on AI-Driven Circuit Verification (ASPDAC 2026, CUHK) — cites GEPA as a promising approach to avoid data scarcity](https://www.cse.cuhk.edu.hk/~byu/papers/C312-ASPDAC2026-Verif.pdf)
+    - [FEM-Bench — scientific-reasoning benchmark using GEPA as baseline optimizer](https://arxiv.org/abs/2512.20732)
+    - [AssayBench — assay-level virtual cell benchmark; GEPA optimizes pipelines before evaluation](https://arxiv.org/abs/2605.10876)
+    - [Reinforced Agent: Inference-Time Feedback for Tool-Calling Agents — reviewer architecture + GEPA prompt optimization](https://arxiv.org/abs/2604.27233)
+    - [Databricks Genie: GEPA-optimized table search inside Databricks' enterprise data agent](https://www.databricks.com/blog/pushing-frontier-data-agents-genie)
 
 ---
 
@@ -430,6 +481,112 @@ Finally:
 We welcome adapters, bug fixes, and new use cases. See [src/gepa/adapters/](src/gepa/adapters/) for adapter examples and the [contributing guide](https://gepa-ai.github.io/gepa/guides/contributing/).
 
 **Want to highlight your use case?** Reach out to [lakshyaaagrawal@berkeley.edu](mailto:lakshyaaagrawal@berkeley.edu) or [submit via GitHub](https://github.com/gepa-ai/gepa/issues/new?title=Project%20Submission&body=Organization:%0A%0AProject%20Description:%0A%0AResults:%0A%0ALink%20to%20paper/blog/code:).
+
+---
+
+## Contributors
+
+Everyone who has committed to this repository, written a post on the [GEPA blog](https://gepa-ai.github.io/gepa/blog/), or authored the [GEPA](https://arxiv.org/abs/2507.19457) or [optimize_anything](https://arxiv.org/abs/2605.19633) paper. This list is generated by [`docs/scripts/generate_contributors.py`](docs/scripts/generate_contributors.py). If you're missing, or you'd like your full name or GitHub account shown, please open an issue or a PR.
+
+<!-- contributors:start -->
+- [Adriano Hernandez](https://github.com/4gatepylon)
+- [akushonkamen](https://github.com/akushonkamen)
+- [alex choi](https://github.com/heyalexchoi)
+- [Alexandros G. Dimakis](https://github.com/Alex-adim)
+- [Alvin Cheung](https://github.com/akcheung)
+- [Andrei Cojocaru](https://github.com/AndreiBerkeley)
+- [Andres Serrano](https://github.com/andressrg)
+- [Aobo Yang](https://github.com/aobo-y)
+- [Aria Haghighi](https://github.com/aria42)
+- [Arnaud Legendre](https://github.com/arnaudleg)
+- [Arnav Singhvi](https://github.com/arnavsinghvi11)
+- [Ben Lerchin](https://github.com/blerchin)
+- [Ben McHone](https://github.com/BenMcH)
+- [Bhartendu Kumar](https://github.com/Bhartendu-Kumar)
+- [Bhavya Chopra](https://github.com/BhavyaC16)
+- [Bryon Kucharski](https://github.com/bryonkucharski)
+- [BSAIPF](https://github.com/BSAIPF)
+- [Caleb Biddulph](https://github.com/CDBiddulph)
+- Changxiu Ji
+- [Chen Qian](https://github.com/chenmoneygithub)
+- [Christopher Potts](https://github.com/cgpotts)
+- [Cristian Rodriguez](https://github.com/CrisRodriguez)
+- Dan Klein
+- [Deepanshu Pathak](https://github.com/deepanshu-iitm)
+- [Devvrit Khatri](https://github.com/devvrit)
+- [Diego Lima](https://github.com/diego-lima)
+- [Diem Nguyen](https://github.com/ngthuydiem)
+- [Dilara Soylu](https://github.com/dilarasoylu)
+- [Donghyun Lee](https://github.com/lukedhlee)
+- [Drew Breunig](https://github.com/dbreunig)
+- [Emmanuel Maminta](https://github.com/egmaminta)
+- Eric Yang
+- [Ethan Aubin](https://github.com/EthanAtLL)
+- [Fredrik Gustafsson](https://github.com/fgn)
+- [Gareth.Y](https://github.com/linjiaye929)
+- [Gnaneswar Villuri](https://github.com/villurignanesh-sbu)
+- [Hanchen Li](https://github.com/Hanchenli)
+- [Herumb Shandilya](https://github.com/krypticmouse)
+- [Hoan Nguyen](https://github.com/nguyenhoan1988)
+- Inderjit S Dhillon
+- [Ion Stoica](https://github.com/istoica)
+- [Isaac Miller](https://github.com/isaacbmiller)
+- James Zou
+- [Jialin Zhang](https://github.com/Benzhang2004)
+- [Jin Long](https://github.com/GoldArowana)
+- [Joseph E. Gonzalez](https://github.com/jegonzal)
+- [Karim Elmaaroufi](https://github.com/KE7)
+- [Koushik Sen](https://github.com/ksen007)
+- [Krista Opsahl-Ong](https://github.com/Kopsahlong)
+- Kunle Olukotun
+- [Kurt Keutzer](https://github.com/keutzer)
+- [Kusha Sareen](https://github.com/kushasareen)
+- [Lakshya A Agrawal](https://github.com/LakshyAAAgrawal)
+- [Leo Ji](https://github.com/nuglifeleoji)
+- [Lutfi Eren Erdogan](https://github.com/xTRam1)
+- [Marius Vach](https://github.com/vacmar01)
+- [Matei Zaharia](https://github.com/mateiz)
+- [Mathieu](https://github.com/enitrat)
+- [MatsErdkamp](https://github.com/MatsErdkamp)
+- [Meng Jiang](https://github.com/mjiang89)
+- [Mert Cemri](https://github.com/mert-cemri)
+- [Michael Hahn](https://github.com/mwildehahn)
+- [Michael J Ryan](https://github.com/XenonMolecule)
+- [Michel Pavlukhin](https://github.com/Archelunch)
+- [Noah Ziems](https://github.com/Ziems)
+- [Omar Khattab](https://github.com/okhat)
+- Oshri Naparstek
+- [Qiu](https://github.com/Jun516)
+- [Qiuyang Mang](https://github.com/joyemang33)
+- Qizheng Zhang
+- [Rishabh Agarwal](https://github.com/agarwl)
+- [Rishabh Tiwari](https://github.com/rishabh-16)
+- [Rishi Khare](https://github.com/rishiskhare)
+- [Rodolfo Nobrega](https://github.com/rodolfo-nobrega)
+- [Rohit Behera](https://github.com/r0h1tb)
+- [Rohit Sandadi](https://github.com/rohitsandadi)
+- [Roi Pony](https://github.com/roipony)
+- [Runyuan He](https://github.com/runyuanhe)
+- [Sanjit A. Seshia](https://github.com/saseshia)
+- [Santiago](https://github.com/saocorley)
+- Satyam Mittal
+- [Seth Kimmel](https://github.com/sethkimmel3)
+- [Shangyin Tan](https://github.com/Shangyint)
+- [Shashikant](https://github.com/Shashikant86)
+- [Shawn Patterson](https://github.com/sh-patterson)
+- [Shriyaa Narayanan](https://github.com/ShriyaaNarayanan)
+- [Sumit Jha](https://github.com/plox-sumit)
+- [Tal Oved](https://github.com/Tal-Oved)
+- [TIRTH THAKKAR](https://github.com/Tirth2530)
+- [Tomu Hirata](https://github.com/TomeHirata)
+- Udi Barzelay
+- Wei-Liang Liao
+- [Wenjie Ma](https://github.com/euclidgame)
+- Xiaokun Chen
+- [Yushu Li](https://github.com/Yushu-Li)
+- [ZF](https://github.com/feizhuzheng)
+- [ZY Liu](https://github.com/liuzhengyang699)
+<!-- contributors:end -->
 
 ---
 

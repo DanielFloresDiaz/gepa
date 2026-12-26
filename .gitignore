@@ -218,3 +218,8 @@ outputs/
 gepa_terminus/
 .vscode/settings.json
 CLAUDE.md
+archive/
+
+# Local MLflow tracking artifacts (TrackingConfig(use_mlflow=True))
+mlflow.db
+mlruns/

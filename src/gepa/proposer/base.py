@@ -32,9 +32,9 @@ class SubsampleEvaluation:
 class CandidateProposal(Generic[DataId, CandidateT]):
     candidate: dict[str, CandidateT]
     parent_program_ids: list[int]
-    subsample_indices: list[DataId]
-    subsample_scores_before: list[float]
-    subsample_scores_after: list[float]
+    subsample_indices: list[DataId] = field(default_factory=list)
+    subsample_scores_before: list[float] = field(default_factory=list)
+    subsample_scores_after: list[float] = field(default_factory=list)
     # Rich evaluation data (superset of scores — includes outputs, objective_scores, trajectories)
     eval_before: SubsampleEvaluation | None = None
     eval_after: SubsampleEvaluation | None = None
@@ -59,6 +59,8 @@ class ProposeNewCandidate(Protocol[DataId]):
     Strategy that receives the current optimizer state and proposes a new candidate or returns None.
     It may compute subsample evaluations, set trace fields in state, etc.
     The engine will handle acceptance and full eval unless the strategy already did those and encoded in metadata.
+    A proposer may expose the loader its minibatch ids come from as a ``trainset`` attribute; the engine
+    compares it against its valset loader to decide whether the two id spaces share a cache namespace.
     """
 
     def propose(self, state: GEPAState[Any, DataId, Any]) -> CandidateProposal | None: ...

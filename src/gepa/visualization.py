@@ -83,6 +83,7 @@ def candidate_tree_dot_from_data(
             tooltip_parts.append(f"--- {comp_name} ---")
             tooltip_parts.append(str(comp_text))
 
+        tooltip = _escape("\n".join(tooltip_parts))
         label = f"{idx}\\n({score:.2f})"
 
         if idx == best_idx:
@@ -92,7 +93,7 @@ def candidate_tree_dot_from_data(
         else:
             color = "lightgray"
 
-        dot_lines.append(f'    {idx} [label="{label}", fillcolor={color}, tooltip=" "];')
+        dot_lines.append(f'    {idx} [label="{label}", fillcolor={color}, tooltip="{tooltip}"];')
 
     for child in range(n):
         for parent in parents[child]:

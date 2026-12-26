@@ -11,6 +11,7 @@ Currently, GEPA has the following adapters:
 - [MCP Adapter](./mcp_adapter/): MCP tool descriptions and system prompt optimization.
 - [TerminalBench Adapter](./terminal_bench_adapter/): Terminal-use agent prompt optimization.
 - [AnyMaths Adapter](./anymaths_adapter/): Mathematical problem-solving with litellm and ollama.
+- [LangChain Adapter](./langchain_adapter/): Integrates GEPA with [LangChain](https://python.langchain.com/) — works with any chat model via `init_chat_model`, plus tool-using agents (`create_agent`), LangGraph graphs, and RAG pipelines.
 
 For [DSPy](https://dspy.ai/) program optimization, use [`dspy.GEPA`](https://dspy.ai/tutorials/gepa_ai_program/) in the DSPy framework.
 

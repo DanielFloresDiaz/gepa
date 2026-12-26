@@ -51,6 +51,23 @@ All commands run from the `gepa/` directory:
 | `make clean` | Remove build artifacts and caches |
 | `make help` | Show all available targets |
 
+## Running Tests
+
+CI runs the default suite. It skips tests marked `llm_live` (they call a real language model) and `extra` (they need optional dependencies):
+
+```shell
+uv run pytest -m "not llm_live and not extra"
+```
+
+Run those locally when you are working on them:
+
+```shell
+uv run pytest -m llm_live
+uv run pytest -m extra
+```
+
+With conda, use the same `-m` flags and call `pytest` directly.
+
 ## Code Linting with Ruff
 
 We follow the [Google Python Style Guide](https://google.github.io/styleguide/pyguide.html) and use `ruff` for both linting and formatting. Pre-commit hooks automatically run `make format` and `make lint` on commit.

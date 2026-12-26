@@ -1,12 +1,24 @@
 # Copyright (c) 2025 Lakshya A Agrawal and the GEPA contributors
 # https://github.com/gepa-ai/gepa
 
+import inspect
 import threading
+import traceback
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-from gepa.core.adapter import CandidateT, DataInst, GEPAAdapter, ProposalFn, RolloutOutput, Trajectory
+from gepa.core.adapter import (
+    CandidateT,
+    DataInst,
+    EvaluationBatch,
+    GEPAAdapter,
+    ProposalFn,
+    ReflectiveDatasetEnricher,
+    RolloutOutput,
+    Trajectory,
+    invoke_batch_evaluate,
+)
 from gepa.core.callbacks import (
     CandidateSelectedEvent,
     EvaluationEndEvent,
@@ -20,15 +32,38 @@ from gepa.core.callbacks import (
     notify_callbacks,
 )
 from gepa.core.data_loader import DataId, DataLoader, ensure_loader
-from gepa.core.state import GEPAState
-from gepa.proposer.base import CandidateProposal, ProposeNewCandidate, SubsampleEvaluation
+from gepa.core.state import TRAINSET_CACHE_SPLIT, GEPAState, _candidate_hash
+from gepa.proposer.base import CandidateProposal, SubsampleEvaluation
 from gepa.proposer.reflective_mutation.base import (
     CandidateSelector,
     LanguageModel,
     ReflectionComponentSelector,
 )
+from gepa.proposer.reflective_mutation.reflection_lm import ReflectionLM, StatelessReflectionLM
 from gepa.strategies.batch_sampler import BatchSampler
 from gepa.strategies.instruction_proposal import InstructionProposalSignature
+from gepa.strategies.proposal_sampling import ProposalTask, SamplingStrategy, SingleMutationSampling
+
+
+def _get_adapter_proposer_with_name(adapter: Any) -> tuple[ProposalFn[Any] | None, str | None]:
+    """Return ``(proposer_fn, attr_name)`` for an adapter's custom proposal method."""
+    adapter_dict = getattr(adapter, "__dict__", {})
+    has_explicit_improvements = "propose_improvements" in adapter_dict or hasattr(type(adapter), "propose_improvements")
+    if has_explicit_improvements:
+        propose_improvements = getattr(adapter, "propose_improvements", None)
+        if propose_improvements is not None:
+            return propose_improvements, "adapter.propose_improvements"
+    has_explicit_new_texts = "propose_new_texts" in adapter_dict or hasattr(type(adapter), "propose_new_texts")
+    if has_explicit_new_texts:
+        propose_new_texts = getattr(adapter, "propose_new_texts", None)
+        if propose_new_texts is not None:
+            return propose_new_texts, "adapter.propose_new_texts"
+    return None, None
+
+
+def _get_adapter_proposer(adapter: Any) -> ProposalFn[Any] | None:
+    """Return the adapter's custom proposal method, supporting both ``propose_improvements`` and ``propose_new_texts``."""
+    return _get_adapter_proposer_with_name(adapter)[0]
 
 
 @dataclass
@@ -47,6 +82,7 @@ class ProposalContext:
     minibatch: list
     parent_ids: list[int]
     is_seed_candidate: bool
+    iteration_id: str | None = None
 
 
 @dataclass
@@ -63,19 +99,32 @@ class ProposalOutput:
     cache_entry: tuple | None = None
 
 
-class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
+class ReflectiveMutationProposer:
     """Implements the reflective mutation flow.
 
-    Supports parallel execution: call :meth:`prepare_proposal` sequentially,
-    then :meth:`execute_proposal` from multiple threads, then
-    :meth:`apply_proposal_output` sequentially.
+    Each iteration, the proposer:
+
+    1. Samples one or more (parent, minibatch) tasks via ``sampling_strategy``
+    2. Batch-evaluates all parents (deduplicated)
+    3. For each task: builds a reflective dataset and proposes improvements
+    4. Batch-evaluates all children
+    5. Returns ALL evaluated proposals as :class:`CandidateProposal` objects —
+       acceptance and selection are applied by the engine, which is the single
+       accept+select authority
+
+    With the default ``SingleMutationSampling``, this produces exactly one
+    task per iteration — matching GEPA's original sequential behavior.
+
+    Also exposes :meth:`prepare_proposal` / :meth:`execute_proposal` /
+    :meth:`apply_proposal_output` for thread-pool parallel proposals
+    (``num_parallel_proposals > 1``).
     """
 
     def __init__(
         self,
         logger: Any,
         trainset: list[DataInst] | DataLoader[DataId, DataInst],
-        adapter: GEPAAdapter[DataInst, Trajectory, RolloutOutput],
+        adapter: GEPAAdapter[DataInst, Trajectory, RolloutOutput, Any],
         candidate_selector: CandidateSelector,
         module_selector: ReflectionComponentSelector,
         batch_sampler: BatchSampler[DataId, DataInst],
@@ -84,8 +133,11 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
         experiment_tracker: Any,
         reflection_lm: LanguageModel | None = None,
         reflection_prompt_template: str | dict[str, str] | None = None,
-        custom_candidate_proposer: ProposalFn | None = None,
+        custom_candidate_proposer: ProposalFn[Any] | None = None,
         callbacks: list[GEPACallback] | None = None,
+        sampling_strategy: SamplingStrategy | None = None,
+        reflection_strategy: ReflectionLM | None = None,
+        reflective_dataset_enricher: ReflectiveDatasetEnricher[Trajectory, RolloutOutput, Any] | None = None,
     ):
         self.logger = logger
         self.trainset = ensure_loader(trainset)
@@ -99,17 +151,40 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
         self.reflection_lm = reflection_lm
         self.custom_candidate_proposer = custom_candidate_proposer
         self.callbacks = callbacks
+        self.sampling_strategy: SamplingStrategy = sampling_strategy or SingleMutationSampling()
+        self.reflective_dataset_enricher = reflective_dataset_enricher
         self._lock = threading.Lock()
 
         self.reflection_prompt_template = reflection_prompt_template
-        # Track parameters for which we've already logged missing template warnings
-        self._missing_template_warnings: set[str] = set()
 
         if isinstance(reflection_prompt_template, dict):
             for _param_name, template in reflection_prompt_template.items():
                 InstructionProposalSignature.validate_prompt_template(template)
         else:
             InstructionProposalSignature.validate_prompt_template(reflection_prompt_template)
+
+        adapter_proposer, adapter_owner = _get_adapter_proposer_with_name(adapter)
+        if reflection_strategy is not None and (adapter_proposer is not None or custom_candidate_proposer is not None):
+            owner = adapter_owner if adapter_owner is not None else "custom_candidate_proposer"
+            raise ValueError(
+                f"reflection_strategy was provided, but {owner} owns proposal generation "
+                "and the reflection strategy would be silently ignored. Remove one of the two."
+            )
+
+        # Reflection LM (#329 Phase 1); None when an adapter/custom proposer owns
+        # reflection. An injected reflection_strategy — any ReflectionLM
+        # implementation, e.g. session-based or ComBEE-style aggregating
+        # reflectors (#329 Phase 2/3) — takes precedence over the stateless
+        # default built from the raw reflection_lm callable.
+        if reflection_strategy is not None:
+            _bind_template = getattr(reflection_strategy, "bind_reflection_prompt_template", None)
+            if callable(_bind_template):
+                _bind_template(reflection_prompt_template)
+        self._reflection_lm: ReflectionLM | None = reflection_strategy or (
+            StatelessReflectionLM(reflection_lm, reflection_prompt_template, logger)
+            if reflection_lm is not None
+            else None
+        )
 
         if self.skip_perfect_score and self.perfect_score is None:
             raise ValueError(
@@ -122,90 +197,179 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
         candidate: dict[str, CandidateT],
         reflective_dataset: Mapping[str, Sequence[Mapping[str, Any]]],
         components_to_update: list[str],
-    ) -> tuple[dict[str, CandidateT], dict[str, str | list[dict[str, Any]]], dict[str, str]]:
+        *,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> tuple[dict[str, CandidateT], dict[str, str | list[dict[str, Any]]], dict[str, str], dict[str, Any]]:
         """Propose new component values for the given components.
 
+        ``metadata`` is an open-ended context dict forwarded to
+        ``custom_candidate_proposer`` when its signature accepts a ``metadata``
+        keyword (or ``**kwargs``); 3-positional-arg proposers are called
+        without it. Keys GEPA currently supplies are both
+        on-disk anchors: ``"iteration_id"`` — this proposal's own slot
+        (``iterations/<iteration_id>/``); and ``"parent_iteration_id"`` — the
+        parent candidate's slot. The adapter-owned ``propose_improvements`` path
+        keeps its 3-positional signature.
+
         Returns:
-            A tuple of (proposed_improvements, prompts, raw_lm_outputs) where each is a
-            dict keyed by component name.  When the adapter or a custom proposer
-            handles the call, prompts and raw_lm_outputs are empty dicts.
+            A tuple of (proposed_improvements, prompts, raw_lm_outputs, reflection_metadata)
+            where the first three are dicts keyed by component name and
+            ``reflection_metadata`` is the ReflectionLM's free-form diagnostics
+            (empty for single-call reflectors; multi-call strategies such as
+            ComBEE record per-call intermediates here).
         """
         empty: dict[str, str | list[dict[str, Any]]] = {}
-        if self.adapter.propose_improvements is not None:
+        adapter_proposer = _get_adapter_proposer(self.adapter)
+        if adapter_proposer is not None:
             return cast(
-                tuple[dict[str, CandidateT], dict[str, str | list[dict[str, Any]]], dict[str, str]],
+                tuple[dict[str, CandidateT], dict[str, str | list[dict[str, Any]]], dict[str, str], dict[str, Any]],
                 (
-                    self.adapter.propose_improvements(
-                        cast(dict[str, Any], candidate), reflective_dataset, components_to_update
-                    ),
+                    adapter_proposer(cast(dict[str, Any], candidate), reflective_dataset, components_to_update),
                     empty,
+                    {},
                     {},
                 ),
             )
 
         if self.custom_candidate_proposer is not None:
+            # Custom proposers may use the 3-positional signature; only
+            # pass metadata= when the signature accepts it.
+            try:
+                sig = inspect.signature(self.custom_candidate_proposer)
+                accepts_metadata = "metadata" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_metadata = False
+            proposed = self.custom_candidate_proposer(
+                cast(dict[str, Any], candidate),
+                reflective_dataset,
+                components_to_update,
+                **({"metadata": metadata} if accepts_metadata else {}),
+            )
             return cast(
-                tuple[dict[str, CandidateT], dict[str, str | list[dict[str, Any]]], dict[str, str]],
-                (
-                    self.custom_candidate_proposer(
-                        cast(dict[str, Any], candidate), reflective_dataset, components_to_update
-                    ),
-                    empty,
-                    {},
-                ),
+                tuple[dict[str, CandidateT], dict[str, str | list[dict[str, Any]]], dict[str, str], dict[str, Any]],
+                (proposed, empty, {}, {}),
             )
 
-        if self.reflection_lm is None:
+        if self._reflection_lm is None:
             raise ValueError("reflection_lm must be provided when adapter.propose_improvements is None.")
 
-        proposed_improvements: dict[str, str] = {}
-        prompts: dict[str, str | list[dict[str, Any]]] = {}
-        raw_lm_outputs: dict[str, str] = {}
-        for name in components_to_update:
-            # Gracefully handle cases where a selected component has no data in reflective_dataset
-            if name not in reflective_dataset or not reflective_dataset.get(name):
-                self.logger.log(f"Component '{name}' is not in reflective dataset. Skipping.")
-                continue
-
-            base_instruction = candidate[name]
-            dataset_with_feedback = reflective_dataset[name]
-
-            # Determine which prompt template to use for this parameter
-            prompt_template = None
-            if isinstance(self.reflection_prompt_template, dict):
-                # Use parameter-specific template if available
-                prompt_template = self.reflection_prompt_template.get(name)
-                if prompt_template is None and name not in self._missing_template_warnings:
-                    self.logger.log(
-                        f"No reflection_prompt_template found for parameter '{name}'. Using default template."
-                    )
-                    self._missing_template_warnings.add(name)
-            else:
-                # Use the single template for all parameters
-                prompt_template = self.reflection_prompt_template
-
-            result, prompt, raw_output = InstructionProposalSignature.run_with_metadata(
-                lm=self.reflection_lm,
-                input_dict={
-                    "current_instruction_doc": base_instruction,
-                    "dataset_with_feedback": dataset_with_feedback,
-                    "prompt_template": prompt_template,
-                },
-            )
-            proposed_improvements[name] = result["new_instruction"]
-            prompts[name] = prompt
-            raw_lm_outputs[name] = raw_output
-        return cast(
-            tuple[dict[str, CandidateT], dict[str, str | list[dict[str, Any]]], dict[str, str]],
-            (proposed_improvements, prompts, raw_lm_outputs),
+        # Delegate to the ReflectionLM (#329 Phase 1). Stateful implementations
+        # return a successor carrying accumulated context; chain it so session
+        # state actually persists (stateless implementations return self,
+        # making this a no-op).
+        proposal, next_lm = self._reflection_lm.reflect(
+            cast(dict[str, str], candidate), reflective_dataset, components_to_update
         )
+        self._reflection_lm = next_lm
+        return cast(
+            tuple[dict[str, CandidateT], dict[str, str | list[dict[str, Any]]], dict[str, str], dict[str, Any]],
+            (proposal.new_texts, proposal.prompts, proposal.raw_lm_outputs, proposal.metadata),
+        )
+
+    # Alias for upstream callers/tests that invoke propose_new_texts directly.
+    propose_new_texts = propose_improvements
+
+    def _propose_texts_batch(
+        self,
+        jobs: list[tuple[dict[str, Any], Mapping[str, Sequence[Mapping[str, Any]]], list[str]]],
+        metadatas: list[Mapping[str, Any] | None] | None = None,
+    ) -> list[tuple[dict[str, Any], dict[str, str | list[dict[str, Any]]], dict[str, str], dict[str, Any]]]:
+        """Propose new component values for many tasks, batching the reflection LM calls.
+
+        ReflectionLM implementations that provide ``reflect_many`` (e.g. the
+        stateless default, which issues one ``litellm.batch_completion``
+        covering every task/component) are batched; implementations that only
+        provide ``reflect()`` are called once per task. When an adapter
+        proposer or custom proposer owns the call, fall back to one invocation
+        per task — their batching, if any, is their concern. ``metadatas`` is
+        index-aligned with ``jobs`` and forwarded per task on that fallback
+        path (custom proposers receive it via ``metadata=``).
+        """
+        mds: list[Mapping[str, Any] | None] = metadatas if metadatas is not None else [None] * len(jobs)
+        if (
+            _get_adapter_proposer(self.adapter) is not None
+            or self.custom_candidate_proposer is not None
+            or self._reflection_lm is None
+        ):
+            return [
+                self.propose_improvements(cand, refds, comps, metadata=md)
+                for (cand, refds, comps), md in zip(jobs, mds, strict=True)
+            ]
+
+        # SingleMutationSampling is #307's original execution path. Going
+        # through reflect_many([job]) lets a batch-capable LM change its call
+        # transport (and potentially its result) despite there being no PxN
+        # parallelism to exploit.
+        if len(jobs) == 1:
+            return [self.propose_improvements(*jobs[0], metadata=mds[0])]
+
+        reflect_many = getattr(self._reflection_lm, "reflect_many", None)
+        if reflect_many is not None:
+            results = list(reflect_many(jobs))
+            if len(results) != len(jobs):
+                raise ValueError(f"ReflectionLM.reflect_many returned {len(results)} results for {len(jobs)} jobs")
+        else:
+            results = []
+            for cand, refds, comps in jobs:
+                proposal, next_lm = self._reflection_lm.reflect(cand, refds, comps)
+                self._reflection_lm = next_lm  # chain stateful reflectors
+                results.append((proposal, next_lm))
+        if results:
+            # For batched reflection, chain to the final returned successor.
+            self._reflection_lm = results[-1][1]
+        return [
+            (proposal.new_texts, proposal.prompts, proposal.raw_lm_outputs, proposal.metadata)
+            for proposal, _next_lm in results
+        ]
+
+    def _propose_texts_batch_safe(
+        self,
+        jobs: list[tuple[dict[str, Any], Mapping[str, Sequence[Mapping[str, Any]]], list[str]]],
+        metadatas: list[Mapping[str, Any] | None] | None = None,
+    ) -> list[tuple[dict[str, Any], dict[str, str | list[dict[str, Any]]], dict[str, str], dict[str, Any]] | None]:
+        """Like :meth:`_propose_texts_batch`, but isolates per-task failures.
+
+        Returns ``None`` in the slot of any task whose reflection raised, so one
+        bad task (or a failed batch) does not sink the whole iteration.
+        """
+        if not jobs:
+            return []
+        mds: list[Mapping[str, Any] | None] = metadatas if metadatas is not None else [None] * len(jobs)
+        try:
+            return list(self._propose_texts_batch(jobs, mds))
+        except Exception as e:
+            self.logger.log(f"Batched reflection failed ({e}); retrying per task.")
+            self.logger.log(traceback.format_exc())
+            out: list[
+                tuple[dict[str, Any], dict[str, str | list[dict[str, Any]]], dict[str, str], dict[str, Any]] | None
+            ] = []
+            for (cand, refds, comps), md in zip(jobs, mds, strict=True):
+                try:
+                    out.append(self.propose_improvements(cand, refds, comps, metadata=md))
+                except Exception as e2:
+                    self.logger.log(f"Per-task reflection failed: {e2}")
+                    out.append(None)
+            return out
+
+    # ------------------------------------------------------------------
+    # Batch evaluate helper
+    # ------------------------------------------------------------------
+
+    def _batch_evaluate(self, items: list[tuple[dict[str, Any], list]]) -> list[EvaluationBatch]:
+        """Evaluate (candidate, batch) pairs via the adapter's batch_evaluate or fallback."""
+        return invoke_batch_evaluate(self.adapter, items, capture_traces=True)
+
+    # ------------------------------------------------------------------
+    # Thread-pool parallel proposal helpers (num_parallel_proposals > 1)
+    # ------------------------------------------------------------------
 
     def prepare_proposal(self, state: GEPAState[Any, Any, Any]) -> ProposalContext:
         """Select parent candidate and sample minibatch. Must be called sequentially.
 
-        Performs the state-dependent, non-parallelizable parts of a proposal:
-        candidate selection, minibatch sampling, and callback notifications
-        that should fire in order.
+        Mutates RNG state via ``candidate_selector`` and ``batch_sampler``,
+        logs selection metrics, and fires pre-execution callbacks.
         """
         i = state.i + 1
 
@@ -237,8 +401,6 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
         )
 
         subsample_ids = self.batch_sampler.next_minibatch_ids(self.trainset, state)
-        minibatch = self.trainset.fetch(subsample_ids)
-
         notify_callbacks(
             self.callbacks,
             "on_minibatch_sampled",
@@ -248,9 +410,13 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
                 trainset_size=len(self.trainset),
             ),
         )
+        minibatch = self.trainset.fetch(subsample_ids)
 
         curr_parent_ids = [p for p in state.parent_program_for_candidate[curr_candidate_idx] if p is not None]
         is_seed_candidate = curr_candidate_idx == 0
+
+        trace_entry = state.full_program_trace[-1] if state.full_program_trace else {}
+        iteration_id = trace_entry.get("iteration_id") or str(trace_entry.get("i", state.i) + 1)
 
         return ProposalContext(
             iteration=i,
@@ -261,6 +427,7 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
             minibatch=minibatch,
             parent_ids=curr_parent_ids,
             is_seed_candidate=is_seed_candidate,
+            iteration_id=iteration_id,
         )
 
     def execute_proposal(self, ctx: ProposalContext, state: GEPAState[Any, Any, Any]) -> ProposalOutput:
@@ -271,6 +438,7 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
         :meth:`apply_proposal_output`.
         """
         i = ctx.iteration
+        iteration_id = ctx.iteration_id or str(i)
         trace_data: dict[str, Any] = {
             # Legacy trace key: index of the candidate selected for mutation.
             "selected_program_candidate": ctx.curr_candidate_idx,
@@ -360,10 +528,6 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
                 proposal=None, total_evals=total_evals, trace_data=trace_data, cache_entry=cache_entry
             )
 
-        self.experiment_tracker.log_metrics(
-            {"subsample_score": sum(eval_curr.scores), "total_metric_calls": total_evals}, step=i
-        )
-
         # 2) Decide which components to update (lock protects RoundRobin state mutation)
         with self._lock:
             components_to_update = self.module_selector(
@@ -375,6 +539,13 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
             reflective_dataset = self.adapter.make_reflective_dataset(
                 ctx.curr_candidate, eval_curr, components_to_update
             )
+            if self.reflective_dataset_enricher is not None:
+                reflective_dataset = self.reflective_dataset_enricher(
+                    candidate=ctx.curr_candidate,
+                    eval_batch=eval_curr,
+                    components_to_update=components_to_update,
+                    reflective_dataset=reflective_dataset,
+                )
 
             reflective_dataset_concrete: dict[str, list[dict[str, Any]]] = {
                 k: [dict(item) for item in v] for k, v in reflective_dataset.items()
@@ -385,6 +556,7 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
                 "on_reflective_dataset_built",
                 ReflectiveDatasetBuiltEvent(
                     iteration=i,
+                    iteration_id=iteration_id,
                     candidate_idx=ctx.curr_candidate_idx,
                     components=components_to_update,
                     dataset=reflective_dataset_concrete,
@@ -402,9 +574,27 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
                 ),
             )
 
-            proposed_improvements, prompts, raw_lm_outputs = self.propose_improvements(
-                ctx.curr_candidate, reflective_dataset, components_to_update
+            parent_iter_id = (
+                state.iteration_id_for_candidate_idx(ctx.curr_candidate_idx)
+                if hasattr(state, "iteration_id_for_candidate_idx")
+                else None
             )
+            proposed_improvements, prompts, raw_lm_outputs, reflection_metadata = self.propose_improvements(
+                ctx.curr_candidate,
+                reflective_dataset,
+                components_to_update,
+                metadata={"iteration_id": iteration_id, "parent_iteration_id": parent_iter_id},
+            )
+
+            _lm_metadata: dict[str, Any] = {}
+            for comp in proposed_improvements:
+                _lm_metadata[f"prompt:{comp}"] = prompts.get(comp, "")
+                _lm_metadata[f"raw_lm_output:{comp}"] = raw_lm_outputs.get(comp, "")
+            for meta_key, meta_val in (reflection_metadata or {}).items():
+                if meta_key.startswith(("prompt:", "raw_lm_output:")):
+                    _lm_metadata[f"reflection_meta:{meta_key}"] = meta_val
+                else:
+                    _lm_metadata[meta_key] = meta_val
 
             notify_callbacks(
                 self.callbacks,
@@ -414,20 +604,14 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
                     proposed_improvements=proposed_improvements,
                     prompts=prompts,
                     raw_lm_outputs=raw_lm_outputs,
+                    metadata=dict(_lm_metadata),
                 ),
             )
-
-            _lm_metadata: dict[str, Any] = {}
-            for comp in proposed_improvements:
-                _lm_metadata[f"prompt:{comp}"] = prompts.get(comp, "")
-                _lm_metadata[f"raw_lm_output:{comp}"] = raw_lm_outputs.get(comp, "")
 
             for component_name, new_value in proposed_improvements.items():
                 self.logger.log(f"Iteration {i}: Proposed improvement for {component_name}: {new_value}")
         except Exception as e:
             self.logger.log(f"Iteration {i}: Exception during reflection/proposal: {e}")
-            import traceback
-
             self.logger.log(traceback.format_exc())
             return ProposalOutput(
                 proposal=None, total_evals=total_evals, trace_data=trace_data, cache_entry=cache_entry
@@ -530,7 +714,7 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
         state.increment_evals(output.total_evals)
         if output.cache_entry is not None and state.evaluation_cache is not None:
             candidate, ids, outputs, scores, obj_scores = output.cache_entry
-            state.evaluation_cache.put_batch(candidate, ids, outputs, scores, obj_scores)
+            state.evaluation_cache.put_batch(candidate, ids, outputs, scores, obj_scores, split=TRAINSET_CACHE_SPLIT)
 
     def propose_output(self, state: GEPAState[Any, Any, Any]) -> ProposalOutput:
         """Run a single reflective mutation iteration, returning a :class:`ProposalOutput`.
@@ -547,13 +731,449 @@ class ReflectiveMutationProposer(ProposeNewCandidate[DataId]):
         )
         return self.execute_proposal(ctx, state)
 
-    def propose(self, state: GEPAState[Any, Any, Any]) -> CandidateProposal | None:
-        """Run a single reflective mutation iteration.
+    # ------------------------------------------------------------------
+    # Main proposal method (batch-based sampling/reflection/evaluation)
+    # ------------------------------------------------------------------
 
-        Convenience method equivalent to :meth:`propose_output` followed by
-        :meth:`apply_proposal_output`.
+    def propose(self, state: GEPAState[Any, Any, Any]) -> list[CandidateProposal]:
+        """Run the reflective mutation pipeline and return all evaluated proposals.
+
+        The proposer generates and minibatch-evaluates candidates; acceptance and
+        selection (which to keep) are the engine's job. With the default
+        ``SingleMutationSampling`` this returns at most one proposal — identical to
+        the original sequential behavior.
         """
-        output = self.propose_output(state)
-        self.apply_proposal_output(output, state)
-        state.full_program_trace[-1].update(output.trace_data)
-        return output.proposal
+        i = state.i + 1
+
+        # Stage 1: Sample (parent, minibatch) tasks
+        tasks = self.sampling_strategy.sample_tasks(state, self.candidate_selector, self.batch_sampler, self.trainset)
+        if not tasks:
+            return []
+
+        # Fire callbacks for each sampled task
+        for task in tasks:
+            notify_callbacks(
+                self.callbacks,
+                "on_candidate_selected",
+                CandidateSelectedEvent(
+                    iteration=i,
+                    candidate_idx=task.parent_idx,
+                    candidate=task.parent_candidate,
+                    score=state.program_full_acceptance_scores_val_set[task.parent_idx],
+                ),
+            )
+            notify_callbacks(
+                self.callbacks,
+                "on_minibatch_sampled",
+                MinibatchSampledEvent(
+                    iteration=i,
+                    minibatch_ids=task.minibatch_ids,
+                    trainset_size=len(self.trainset),
+                ),
+            )
+
+        # Stage 2: Batch evaluate parents (deduplicated)
+        unique_keys: dict[tuple[str, tuple], tuple[dict[str, Any], list[Any]]] = {}
+        task_to_key: list[tuple[str, tuple]] = []
+        for task in tasks:
+            key = (_candidate_hash(task.parent_candidate), tuple(task.minibatch_ids))
+            unique_keys.setdefault(key, (task.parent_candidate, task.minibatch))
+            task_to_key.append(key)
+
+        key_list = list(unique_keys.keys())
+        items = [unique_keys[k] for k in key_list]
+
+        # Fire evaluation start callbacks for each task
+        for task in tasks:
+            notify_callbacks(
+                self.callbacks,
+                "on_evaluation_start",
+                EvaluationStartEvent(
+                    iteration=i,
+                    candidate_idx=task.parent_idx,
+                    batch_size=len(task.minibatch),
+                    capture_traces=True,
+                    parent_ids=[p for p in state.parent_program_for_candidate[task.parent_idx] if p is not None],
+                    inputs=task.minibatch,
+                    is_seed_candidate=task.parent_idx == 0,
+                ),
+            )
+
+        parent_evals = self._batch_evaluate(items)
+        key_to_eval: dict[tuple[str, tuple], EvaluationBatch] = dict(zip(key_list, parent_evals, strict=True))
+
+        # Fire evaluation end callbacks for each task
+        for task, key in zip(tasks, task_to_key, strict=True):
+            eval_curr = key_to_eval[key]
+            notify_callbacks(
+                self.callbacks,
+                "on_evaluation_end",
+                EvaluationEndEvent(
+                    iteration=i,
+                    candidate_idx=task.parent_idx,
+                    scores=eval_curr.scores,
+                    has_trajectories=bool(eval_curr.trajectories),
+                    parent_ids=[p for p in state.parent_program_for_candidate[task.parent_idx] if p is not None],
+                    outputs=eval_curr.outputs,
+                    trajectories=eval_curr.trajectories,
+                    objective_scores=eval_curr.objective_scores,
+                    is_seed_candidate=task.parent_idx == 0,
+                ),
+            )
+
+        total_parent_evals = sum(
+            e.num_metric_calls if e.num_metric_calls is not None else len(items[idx][1])
+            for idx, e in enumerate(parent_evals)
+        )
+        state.increment_evals(total_parent_evals)
+
+        # Update evaluation cache for parents
+        if state.evaluation_cache is not None:
+            for task, key in zip(tasks, task_to_key, strict=True):
+                eval_curr = key_to_eval[key]
+                objective_scores_list = list(eval_curr.objective_scores) if eval_curr.objective_scores else None
+                state.evaluation_cache.put_batch(
+                    task.parent_candidate,
+                    task.minibatch_ids,
+                    eval_curr.outputs,
+                    eval_curr.scores,
+                    objective_scores_list,
+                    split=TRAINSET_CACHE_SPLIT,
+                )
+
+        # Trace: legacy first-task keys (pre-#329 tooling compatibility) plus
+        # full per-task records — multi-task iterations record every task, not
+        # just the first. Tasks that get skipped later simply never receive
+        # score keys.
+        first_task = tasks[0]
+        state.full_program_trace[-1]["selected_program_candidate"] = first_task.parent_idx
+        state.full_program_trace[-1]["subsample_ids"] = first_task.minibatch_ids
+        state.full_program_trace[-1]["n_tasks"] = len(tasks)
+        state.full_program_trace[-1]["tasks"] = [
+            {"parent_idx": task.parent_idx, "subsample_ids": list(task.minibatch_ids)} for task in tasks
+        ]
+        self.logger.log(
+            f"Iteration {i}: Selected candidate {first_task.parent_idx} "
+            f"acceptance score: {state.program_full_acceptance_scores_val_set[first_task.parent_idx]}"
+        )
+
+        self.experiment_tracker.log_metrics(
+            {
+                "iteration": i,
+                "selected_program_candidate": first_task.parent_idx,
+                "total_metric_calls": state.total_num_evals,
+            },
+            step=i,
+        )
+
+        # On-disk anchor (``iterations/<iteration_id>/``) for this iteration's
+        # proposals, stamped on the trace entry when the engine opened the
+        # slot; fall back to the legacy sequence anchor for entries that
+        # predate it. Every task in the batch shares the slot, and therefore
+        # the anchor.
+        trace_entry = state.full_program_trace[-1]
+        iteration_id = trace_entry.get("iteration_id") or str(trace_entry.get("i", 0) + 1)
+
+        # Stage 3a: Build reflective datasets + fire pre-reflection callbacks (per task).
+        # ``prepared`` holds one slot per task (None = skipped); ``jobs`` is the
+        # subset that will reflect, in order, so the reflection LM can batch them.
+        prepared: list[tuple[ProposalTask, EvaluationBatch, list[str], Any] | None] = []
+        for task, key in zip(tasks, task_to_key, strict=True):
+            eval_curr = key_to_eval[key]
+
+            if not eval_curr.trajectories:
+                self.logger.log(f"Iteration {i}: No trajectories for parent {task.parent_idx}. Skipping.")
+                notify_callbacks(
+                    self.callbacks,
+                    "on_evaluation_skipped",
+                    EvaluationSkippedEvent(
+                        iteration=i,
+                        candidate_idx=task.parent_idx,
+                        reason="no_trajectories",
+                        scores=eval_curr.scores,
+                        is_seed_candidate=task.parent_idx == 0,
+                    ),
+                )
+                prepared.append(None)
+                continue
+
+            if (
+                self.skip_perfect_score
+                and self.perfect_score is not None
+                and all(s is not None and s >= self.perfect_score for s in eval_curr.scores)
+            ):
+                self.logger.log(f"Iteration {i}: All subsample scores perfect for parent {task.parent_idx}. Skipping.")
+                notify_callbacks(
+                    self.callbacks,
+                    "on_evaluation_skipped",
+                    EvaluationSkippedEvent(
+                        iteration=i,
+                        candidate_idx=task.parent_idx,
+                        reason="all_scores_perfect",
+                        scores=eval_curr.scores,
+                        is_seed_candidate=task.parent_idx == 0,
+                    ),
+                )
+                prepared.append(None)
+                continue
+
+            predictor_names = self.module_selector(
+                state, eval_curr.trajectories, eval_curr.scores, task.parent_idx, task.parent_candidate
+            )
+
+            try:
+                reflective_dataset = self.adapter.make_reflective_dataset(
+                    task.parent_candidate, eval_curr, predictor_names
+                )
+                if self.reflective_dataset_enricher is not None:
+                    reflective_dataset = self.reflective_dataset_enricher(
+                        candidate=task.parent_candidate,
+                        eval_batch=eval_curr,
+                        components_to_update=predictor_names,
+                        reflective_dataset=reflective_dataset,
+                    )
+                reflective_dataset_concrete: dict[str, list[dict[str, Any]]] = {
+                    k: [dict(item) for item in v] for k, v in reflective_dataset.items()
+                }
+                notify_callbacks(
+                    self.callbacks,
+                    "on_reflective_dataset_built",
+                    ReflectiveDatasetBuiltEvent(
+                        iteration=i,
+                        iteration_id=iteration_id,
+                        candidate_idx=task.parent_idx,
+                        components=predictor_names,
+                        dataset=reflective_dataset_concrete,
+                    ),
+                )
+                notify_callbacks(
+                    self.callbacks,
+                    "on_proposal_start",
+                    ProposalStartEvent(
+                        iteration=i,
+                        parent_candidate=task.parent_candidate,
+                        components=predictor_names,
+                        reflective_dataset=reflective_dataset_concrete,
+                    ),
+                )
+            except Exception as e:
+                self.logger.log(f"Iteration {i}: Exception building reflective dataset: {e}")
+                self.logger.log(traceback.format_exc())
+                prepared.append(None)
+                continue
+
+            prepared.append((task, eval_curr, predictor_names, reflective_dataset))
+
+        # Stage 3b: Reflect across all prepared tasks — one batched LM call when the
+        # reflection LM supports it (litellm.batch_completion), else per task.
+        # Each job carries a metadata dict for custom proposers. Both keys are
+        # on-disk anchors (``iterations/<id>/``): ``iteration_id`` is this
+        # proposal's own slot, ``parent_iteration_id`` the parent's.
+        jobs = [(p[0].parent_candidate, p[3], p[2]) for p in prepared if p is not None]
+        job_metadatas: list[Mapping[str, Any] | None] = [
+            {
+                "iteration_id": iteration_id,
+                "parent_iteration_id": state.iteration_id_for_candidate_idx(p[0].parent_idx),
+            }
+            for p in prepared
+            if p is not None
+        ]
+        batch_texts = iter(self._propose_texts_batch_safe(jobs, job_metadatas))
+
+        # Stage 3c: Build each child candidate from its proposed component updates.
+        children: list[tuple[ProposalTask, dict[str, Any], EvaluationBatch, dict[str, Any]] | None] = []
+        for p in prepared:
+            if p is None:
+                children.append(None)
+                continue
+            task, eval_curr, _predictor_names, _reflective_dataset = p
+            texts = next(batch_texts)
+            if texts is None:
+                children.append(None)
+                continue
+            proposed_improvements, prompts, raw_outputs, reflection_metadata = texts
+
+            if not proposed_improvements:
+                # Reflection produced no updates (e.g. every requested
+                # component was missing from the reflective dataset). A child
+                # would be identical to its parent: don't burn minibatch
+                # metric calls evaluating it.
+                self.logger.log(f"Iteration {i}: Empty proposal (no component updates). Skipping.")
+                notify_callbacks(
+                    self.callbacks,
+                    "on_evaluation_skipped",
+                    EvaluationSkippedEvent(
+                        iteration=i,
+                        candidate_idx=task.parent_idx,
+                        reason="empty_proposal",
+                        scores=eval_curr.scores,
+                        is_seed_candidate=False,
+                    ),
+                )
+                children.append(None)
+                continue
+
+            _lm_metadata: dict[str, Any] = {}
+            # Stable per-proposal identifier (iteration-taskindex): downstream
+            # consumers (run manifests, #346's per-proposal state anchors) can
+            # key on this instead of positional inference.
+            _lm_metadata["proposal_id"] = f"{i}-{len(children)}"
+            for comp in proposed_improvements:
+                _lm_metadata[f"prompt:{comp}"] = prompts.get(comp, "")
+                _lm_metadata[f"raw_lm_output:{comp}"] = raw_outputs.get(comp, "")
+            # Multi-call reflection diagnostics (e.g. ComBEE per-call
+            # intermediates) flow into the proposal metadata for callbacks,
+            # trackers, and the run manifest. Keys that would collide with the
+            # reserved prompt:/raw_lm_output: namespaces are remapped so a
+            # reflector cannot inject phantom components into proposal tables.
+            for meta_key, meta_val in (reflection_metadata or {}).items():
+                if meta_key.startswith(("prompt:", "raw_lm_output:")):
+                    _lm_metadata[f"reflection_meta:{meta_key}"] = meta_val
+                else:
+                    _lm_metadata[meta_key] = meta_val
+
+            for pname, value in proposed_improvements.items():
+                self.logger.log(f"Iteration {i}: Proposed improvement for {pname}: {value}")
+
+            notify_callbacks(
+                self.callbacks,
+                "on_proposal_end",
+                make_proposal_end_event(
+                    iteration=i,
+                    proposed_improvements=proposed_improvements,
+                    prompts=prompts,
+                    raw_lm_outputs=raw_outputs,
+                    metadata=dict(_lm_metadata),
+                ),
+            )
+
+            new_candidate = task.parent_candidate.copy()
+            for name, value in proposed_improvements.items():
+                assert name in new_candidate, f"{name} missing in candidate"
+                new_candidate[name] = value
+
+            children.append((task, new_candidate, eval_curr, _lm_metadata))
+
+        # Stage 4: Batch evaluate children
+        valid_children = [(idx, c) for idx, c in enumerate(children) if c is not None]
+        if not valid_children:
+            return []
+
+        child_items = [(c[1], c[0].minibatch) for _, c in valid_children]
+
+        # Fire evaluation start callbacks for each child candidate (parity with
+        # the pre-batch sequential path, which emitted these around the new
+        # candidate's minibatch evaluation; candidate_idx is None because the
+        # child is not in the candidate pool yet)
+        for _, (task, _new_candidate, _eval_curr, _meta) in valid_children:
+            notify_callbacks(
+                self.callbacks,
+                "on_evaluation_start",
+                EvaluationStartEvent(
+                    iteration=i,
+                    candidate_idx=None,
+                    batch_size=len(task.minibatch),
+                    capture_traces=True,
+                    parent_ids=[task.parent_idx],
+                    inputs=task.minibatch,
+                    is_seed_candidate=False,
+                ),
+            )
+
+        child_evals = self._batch_evaluate(child_items)
+
+        # Fire evaluation end callbacks for each child candidate
+        for (_, (task, _new_candidate, _eval_curr, _meta)), child_eval in zip(valid_children, child_evals, strict=True):
+            notify_callbacks(
+                self.callbacks,
+                "on_evaluation_end",
+                EvaluationEndEvent(
+                    iteration=i,
+                    candidate_idx=None,
+                    scores=child_eval.scores,
+                    has_trajectories=bool(child_eval.trajectories),
+                    parent_ids=[task.parent_idx],
+                    outputs=child_eval.outputs,
+                    trajectories=child_eval.trajectories,
+                    objective_scores=child_eval.objective_scores,
+                    is_seed_candidate=False,
+                ),
+            )
+
+        total_child_evals = sum(
+            e.num_metric_calls if e.num_metric_calls is not None else len(child_items[idx][1])
+            for idx, e in enumerate(child_evals)
+        )
+        state.increment_evals(total_child_evals)
+
+        # Update evaluation cache for children
+        if state.evaluation_cache is not None:
+            for (_, (task, new_candidate, _, _)), child_eval in zip(valid_children, child_evals, strict=True):
+                new_obj_scores = list(child_eval.objective_scores) if child_eval.objective_scores else None
+                state.evaluation_cache.put_batch(
+                    new_candidate,
+                    task.minibatch_ids,
+                    child_eval.outputs,
+                    child_eval.scores,
+                    new_obj_scores,
+                    split=TRAINSET_CACHE_SPLIT,
+                )
+
+        # Trace: per-task before/after scores (children is index-aligned with tasks)
+        trace_tasks = state.full_program_trace[-1].get("tasks")
+        if trace_tasks is not None:
+            for (child_idx, (_task, _nc, eval_curr, _md)), child_eval in zip(valid_children, child_evals, strict=True):
+                trace_tasks[child_idx]["subsample_scores"] = list(eval_curr.scores)
+                trace_tasks[child_idx]["new_subsample_scores"] = list(child_eval.scores)
+
+        # Log subsample scores for first task (trace compatibility)
+        if valid_children:
+            first_child_idx = valid_children[0][0]
+            first_child = children[first_child_idx]
+            if first_child is not None:
+                state.full_program_trace[-1]["subsample_scores"] = key_to_eval[task_to_key[first_child_idx]].scores
+                state.full_program_trace[-1]["new_subsample_scores"] = child_evals[0].scores
+
+                subsample_before = sum(key_to_eval[task_to_key[first_child_idx]].scores)
+                subsample_after = sum(child_evals[0].scores)
+                self.experiment_tracker.log_metrics(
+                    {
+                        # pre-#329 key names, kept for existing dashboards
+                        "subsample_score": subsample_before,
+                        "new_subsample_score": subsample_after,
+                        "subsample/before": subsample_before,
+                        "subsample/after": subsample_after,
+                        "total_metric_calls": state.total_num_evals,
+                    },
+                    step=i,
+                )
+
+        # Stage 5: Build proposals
+        proposals: list[CandidateProposal] = []
+        for (_, (task, new_candidate, eval_curr, _lm_metadata)), child_eval in zip(
+            valid_children, child_evals, strict=True
+        ):
+            proposal = CandidateProposal(
+                candidate=new_candidate,
+                parent_program_ids=[task.parent_idx],
+                subsample_indices=task.minibatch_ids,
+                subsample_scores_before=eval_curr.scores,
+                subsample_scores_after=child_eval.scores,
+                eval_before=SubsampleEvaluation(
+                    scores=eval_curr.scores,
+                    outputs=eval_curr.outputs,
+                    objective_scores=list(eval_curr.objective_scores) if eval_curr.objective_scores else None,
+                    trajectories=eval_curr.trajectories,
+                ),
+                eval_after=SubsampleEvaluation(
+                    scores=child_eval.scores,
+                    outputs=child_eval.outputs,
+                    objective_scores=list(child_eval.objective_scores) if child_eval.objective_scores else None,
+                    trajectories=child_eval.trajectories,
+                ),
+                tag="reflective_mutation",
+                metadata=_lm_metadata,
+            )
+            proposals.append(proposal)
+
+        return proposals

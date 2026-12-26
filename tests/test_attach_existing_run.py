@@ -5,8 +5,8 @@
 
 from unittest.mock import MagicMock, patch
 
+from gepa.gepa_launcher import GEPAConfig, TrackingConfig
 from gepa.logging.experiment_tracker import ExperimentTracker, create_experiment_tracker
-from gepa.optimize_anything import GEPAConfig, TrackingConfig
 
 # ---------------------------------------------------------------------------
 # ExperimentTracker — wandb_attach_existing
@@ -181,7 +181,7 @@ class TestTrackingConfig:
 
     def test_config_wired_to_tracker_via_optimize_anything(self):
         """TrackingConfig.wandb_attach_existing reaches the ExperimentTracker."""
-        from gepa.optimize_anything import EngineConfig, ReflectionConfig, optimize_anything
+        from gepa.gepa_launcher import EngineConfig, ReflectionConfig, optimize_anything
 
         created_trackers: list[ExperimentTracker] = []
         original = create_experiment_tracker
@@ -192,8 +192,8 @@ class TestTrackingConfig:
             return t
 
         with (
-            patch("gepa.optimize_anything.create_experiment_tracker", side_effect=spy),
-            patch("gepa.optimize_anything.GEPAEngine") as mock_cls,
+            patch("gepa.gepa_launcher.create_experiment_tracker", side_effect=spy),
+            patch("gepa.gepa_launcher.GEPAEngine") as mock_cls,
             patch("wandb.login"),
             patch("wandb.init"),
             patch("wandb.finish"),
@@ -384,7 +384,7 @@ class TestKeyPrefix:
 
     def test_prefix_via_tracking_config(self):
         """key_prefix in TrackingConfig is wired to ExperimentTracker."""
-        from gepa.optimize_anything import GEPAConfig, TrackingConfig
+        from gepa.gepa_launcher import GEPAConfig, TrackingConfig
 
         created: list[ExperimentTracker] = []
         original = create_experiment_tracker
@@ -395,8 +395,8 @@ class TestKeyPrefix:
             return t
 
         with (
-            patch("gepa.optimize_anything.create_experiment_tracker", side_effect=spy),
-            patch("gepa.optimize_anything.GEPAEngine") as mock_cls,
+            patch("gepa.gepa_launcher.create_experiment_tracker", side_effect=spy),
+            patch("gepa.gepa_launcher.GEPAEngine") as mock_cls,
             patch("wandb.login"),
             patch("wandb.init"),
             patch("wandb.finish"),
@@ -420,7 +420,7 @@ class TestKeyPrefix:
             mock_engine.run.return_value = mock_state
             mock_cls.return_value = mock_engine
 
-            from gepa.optimize_anything import EngineConfig, ReflectionConfig, optimize_anything
+            from gepa.gepa_launcher import EngineConfig, ReflectionConfig, optimize_anything
 
             optimize_anything(
                 seed_candidate="x",

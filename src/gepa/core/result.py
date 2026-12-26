@@ -1,7 +1,7 @@
 # Copyright (c) 2025 Lakshya A Agrawal and the GEPA contributors
 # https://github.com/gepa-ai/gepa
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Generic
 
 from gepa.core.adapter import CandidateT, RolloutOutput
@@ -25,14 +25,26 @@ class GEPAResult(Generic[RolloutOutput, DataId, CandidateT]):
             mean of per-example criterion improvement). Raw per-example metric scores are in
             ``val_per_example_scores``; per-example acceptance scores are in
             ``val_per_example_acceptance_scores``.
+        best_score: Aggregate validation score of the best candidate.
+        total_evals: Eval-server call count when this result came from
+            :func:`~gepa.optimize_anything.optimize_anything` (``budget.used``).
+            Falls back to ``total_metric_calls`` for launcher-only / deserialized
+            snapshots.
         candidates: All candidates explored during optimization.
         parents: Lineage — ``parents[i]`` is a list of parent indices for candidate ``i``.
         per_val_instance_best_candidates: Pareto frontier — per validation example,
             the set of candidate indices achieving the best per-example acceptance score.
         best_refiner_prompt: The refiner prompt from the best candidate (if refiner was enabled).
+        eval_log: Per-eval records from the OA eval server (empty on launcher-only results).
+        metadata: Free-form run metadata (wall time, budget, cost, held-out test
+            scores, ...). The candidate pool lives on this object (``candidates``,
+            ``best_idx``, ...); ``metadata`` does **not** nest a ``gepa_result``.
 
     Serialization:
-        ``to_dict()`` / ``from_dict()`` for JSON-safe round-tripping.
+        ``to_dict()`` / ``from_dict()`` for JSON-safe round-tripping of the
+        candidate pool and GEPA-core fields. ``eval_log``, ``metadata``, and
+        ``eval_server_calls`` are runtime conveniences and are omitted so the
+        JSON contract stays byte-stable.
 
     Example::
 
@@ -66,6 +78,18 @@ class GEPAResult(Generic[RolloutOutput, DataId, CandidateT]):
     # This is the internal dict key used to wrap str seed_candidates.
     _str_candidate_key: str | None = None
 
+    # Universal-core run data, populated on every run regardless of engine.
+    # Generic (non-gepa) engines return a single-candidate snapshot but still
+    # carry their eval log and free-form metadata (wall time, budget, cost,
+    # held-out test scores, ...). These are runtime conveniences and are
+    # intentionally NOT part of ``to_dict()`` — that stays a JSON-safe pool
+    # snapshot for the frozen serialization contract.
+    eval_log: list[dict[str, Any]] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    # OA eval-server call count (``server.budget.used``). Distinct from
+    # ``total_metric_calls``, which is GEPA core's own counter.
+    eval_server_calls: int | None = None
+
     _VALIDATION_SCHEMA_VERSION: ClassVar[int] = 3
 
     # -------- Convenience properties --------
@@ -81,6 +105,39 @@ class GEPAResult(Generic[RolloutOutput, DataId, CandidateT]):
     def best_idx(self) -> int:
         scores = self.val_acceptance_scores
         return max(range(len(scores)), key=lambda i: scores[i])
+
+    @property
+    def best_score(self) -> float:
+        """Aggregate validation score of the best candidate.
+
+        Uses the mean of raw per-example scores when available, falling back to
+        ``val_acceptance_scores[best_idx]`` for single-candidate non-GEPA
+        snapshots that have no per-example breakdown. Returns ``-inf`` only for
+        the degenerate empty pool.
+        """
+        if not self.val_acceptance_scores:
+            return float("-inf")
+        idx = self.best_idx
+        if idx < len(self.val_per_example_scores) and self.val_per_example_scores[idx]:
+            per_example = self.val_per_example_scores[idx]
+            return sum(per_example.values()) / len(per_example)
+        return self.val_acceptance_scores[idx]
+
+    @property
+    def total_evals(self) -> int:
+        """Eval-server call count, mirroring lean ``Result.total_evals``.
+
+        Prefers ``eval_server_calls`` (``server.budget.used`` from the OA layer)
+        when this result was produced by ``optimize_anything``. Falls back to
+        ``total_metric_calls`` (GEPA core) and then
+        ``sum(discovery_eval_counts)`` for launcher-only / deserialized
+        snapshots that never went through the eval server.
+        """
+        if self.eval_server_calls is not None:
+            return self.eval_server_calls
+        if self.total_metric_calls is not None:
+            return self.total_metric_calls
+        return sum(self.discovery_eval_counts)
 
     @property
     def best_candidate(self) -> CandidateT | dict[str, CandidateT]:
@@ -310,12 +367,15 @@ class GEPAResult(Generic[RolloutOutput, DataId, CandidateT]):
             objective: set(front) for objective, front in state.program_at_pareto_front_objectives.items()
         }
         objective_front = dict(state.objective_pareto_front)
+        best_outputs_valset = getattr(state, "best_outputs_valset", None)
+        if best_outputs_valset is not None:
+            best_outputs_valset = {val_id: list(outputs) for val_id, outputs in best_outputs_valset.items()}
 
         return GEPAResult[RolloutOutput, DataId, CandidateT](
-            candidates=list(state.program_candidates),
-            parents=list(state.parent_program_for_candidate),
+            candidates=[dict(candidate) for candidate in state.program_candidates],
+            parents=[list(parents) for parents in state.parent_program_for_candidate],
             val_acceptance_scores=list(state.program_full_acceptance_scores_val_set),
-            best_outputs_valset=getattr(state, "best_outputs_valset", None),
+            best_outputs_valset=best_outputs_valset,
             val_per_example_scores=[dict(scores) for scores in state.prog_candidate_per_example_scores],
             val_per_example_acceptance_scores=[
                 dict(scores) for scores in state.prog_candidate_per_example_acceptance_scores
