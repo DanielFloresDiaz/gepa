@@ -49,6 +49,7 @@ Callback system for observing and instrumenting GEPA optimization runs.
 - [`CandidateRejectedEvent`](callbacks/CandidateRejectedEvent.md)
 - [`EvaluationStartEvent`](callbacks/EvaluationStartEvent.md)
 - [`EvaluationEndEvent`](callbacks/EvaluationEndEvent.md)
+- [`FullEvaluationStartEvent`](callbacks/FullEvaluationStartEvent.md)
 - [`ValsetEvaluatedEvent`](callbacks/ValsetEvaluatedEvent.md)
 - [`ParetoFrontUpdatedEvent`](callbacks/ParetoFrontUpdatedEvent.md)
 - [`MergeAttemptedEvent`](callbacks/MergeAttemptedEvent.md)
