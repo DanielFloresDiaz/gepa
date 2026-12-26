@@ -83,9 +83,9 @@ GEPA fires 23 event types.  Each is a `TypedDict` — access fields with `event[
 
 | Method | When | Key fields |
 |--------|------|-----------|
-| `on_reflective_dataset_built` | Reflective dataset assembled | `iteration`, `candidate_idx`, `components`, `dataset` |
+| `on_reflective_dataset_built` | Reflective dataset assembled | `iteration`, `candidate_idx`, `components`, `dataset`, `iteration_id` (optional) |
 | `on_proposal_start` | Before calling the reflection LM | `iteration`, `parent_candidate`, `components`, `reflective_dataset` |
-| `on_proposal_end` | After the reflection LM responds | `iteration`, `proposed_improvements`, `prompts`, `raw_lm_outputs` |
+| `on_proposal_end` | After the reflection LM responds | `iteration`, `proposed_improvements`, `prompts`, `raw_lm_outputs`, `metadata` (optional) |
 
 !!! note "Deprecated callback field"
     `new_instructions` on `on_proposal_end` is a deprecated alias for `proposed_improvements` and will be removed in a future release.

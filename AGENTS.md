@@ -18,9 +18,10 @@ make install
 
 - `src/gepa/` — main package source
   - `core/` — optimization loop, state, evaluation
+  - `oa/` — engine-pluggable `optimize_anything` framework, engines, and eval server
   - `proposer/` — candidate proposal and mutation logic
-  - `adapters/` — integration adapters (DSPy, RAG, MCP, etc.)
-  - `strategies/` — batch sampling and candidate selection
+  - `adapters/` — integration adapters (Default, Confidence, RAG, MCP, LangChain, etc.)
+  - `strategies/` — batch sampling, candidate/proposal selection, reflection, and acceptance
   - `logging/` — experiment tracking and logging
 - `tests/` — pytest test suite
 - `docs/` — mkdocs documentation site
